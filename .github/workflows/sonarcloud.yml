@@ -28,7 +28,7 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          pytest tests/ --cov=hooks --cov-report=xml:coverage.xml --cov-report=term-missing || true
+          pytest tests/ --cov=hooks --cov=scripts --cov-report=xml:coverage.xml --cov-report=term-missing || true
 
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@v6

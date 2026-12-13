@@ -31,6 +31,7 @@ dev = [
     "hypothesis>=6.100.0",  # Property-based testing
     "ruff>=0.4.0",
     "fastapi>=0.100.0",  # For testing custom_auth hook
+    "cryptography>=42.0.0",  # For testing scripts/check_ca_distrust.py
 ]
 
 [project.scripts]
