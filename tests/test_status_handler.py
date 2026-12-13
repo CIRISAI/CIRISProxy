@@ -760,3 +760,112 @@ class TestServiceStatusRollup:
             assert status["status"] == STATUS_OPERATIONAL
         else:
             assert status["status"] == STATUS_OUTAGE
+
+
+# =============================================================================
+# Stale-while-revalidate (CIRISStatus#84)
+# =============================================================================
+
+
+@pytest.fixture
+def swr_state():
+    """Reset the module cache and the shared refresh task around each test."""
+    import hooks.status_handler as sh
+
+    sh._status_cache = {}
+    sh._cache_timestamp = 0
+    sh._refresh_task = None
+    yield sh
+    sh._status_cache = {}
+    sh._cache_timestamp = 0
+    sh._refresh_task = None
+
+
+class TestStaleWhileRevalidate:
+    """A caller never waits on upstream providers while a usable cache exists."""
+
+    @staticmethod
+    def _slow_checks(sh, calls, gate):
+        async def fake_check(client, provider_id, config):
+            calls.append(provider_id)
+            await gate.wait()
+            result = sh._init_provider_result(provider_id, config)
+            result["status"] = STATUS_OPERATIONAL
+            return result
+
+        return fake_check
+
+    @pytest.mark.asyncio
+    async def test_stale_cache_is_served_without_waiting(self, swr_state):
+        import asyncio
+
+        sh = swr_state
+        stale = {"service": "cirisproxy", "status": STATUS_OPERATIONAL, "providers": [], "checked_at": "old"}
+        sh._status_cache = stale
+        sh._cache_timestamp = time.monotonic() - 60  # the status node's poll gap
+
+        calls, gate = [], asyncio.Event()
+        with patch.object(sh, "check_provider", self._slow_checks(sh, calls, gate)):
+            # Providers are blocked on `gate`: if get_status waited on them,
+            # this would time out.
+            result = await asyncio.wait_for(sh.get_status(), timeout=0.5)
+            assert result is stale
+
+            # ...and a refresh was started behind it, which replaces the cache.
+            gate.set()
+            await sh._refresh_task
+
+        assert sh._status_cache is not stale
+        assert sh._status_cache["checked_at"] != "old"
+        assert len(calls) == len(PROVIDERS)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_stale_callers_share_one_refresh(self, swr_state):
+        import asyncio
+
+        sh = swr_state
+        sh._status_cache = {"service": "cirisproxy", "status": STATUS_OPERATIONAL, "providers": []}
+        sh._cache_timestamp = time.monotonic() - 60
+
+        calls, gate = [], asyncio.Event()
+        with patch.object(sh, "check_provider", self._slow_checks(sh, calls, gate)):
+            # Five stale callers return at once (a timeout here means they
+            # waited on the providers)...
+            await asyncio.wait_for(
+                asyncio.gather(*(sh.get_status() for _ in range(5))), timeout=0.5
+            )
+            gate.set()
+            await sh._refresh_task
+
+        # One fan-out, not five.
+        assert len(calls) == len(PROVIDERS)
+
+    @pytest.mark.asyncio
+    async def test_empty_cache_waits_for_the_first_check(self, swr_state):
+        import asyncio
+
+        sh = swr_state
+        calls, gate = [], asyncio.Event()
+        gate.set()
+        with patch.object(sh, "check_provider", self._slow_checks(sh, calls, gate)):
+            result = await sh.get_status()
+
+        assert result["service"] == "cirisproxy"
+        assert len(result["providers"]) == len(PROVIDERS)
+
+    @pytest.mark.asyncio
+    async def test_cache_past_max_stale_is_not_served(self, swr_state):
+        import asyncio
+
+        sh = swr_state
+        ancient = {"service": "cirisproxy", "status": STATUS_OPERATIONAL, "providers": [], "checked_at": "ancient"}
+        sh._status_cache = ancient
+        sh._cache_timestamp = time.monotonic() - sh.CACHE_MAX_STALE_SECONDS - 1
+
+        calls, gate = [], asyncio.Event()
+        gate.set()
+        with patch.object(sh, "check_provider", self._slow_checks(sh, calls, gate)):
+            result = await sh.get_status()
+
+        assert result is not ancient
+        assert result["checked_at"] != "ancient"
