@@ -47,10 +47,26 @@ except ImportError:  # pragma: no cover
         load_configured_models,
     )
 
-# Cache for rate limiting - prevents hammering upstream providers
+# Cache for rate limiting - prevents hammering upstream providers.
+#
+# Stale-while-revalidate (CIRISStatus#84). The fan-out in `_refresh_status`
+# waits for the SLOWEST provider's health check (0.3-1.3 s measured on the US
+# host, 10 s timeout), and it used to run inside the request whenever the cache
+# was older than the TTL. The status node polls once a minute, so EVERY poll
+# missed the 10 s cache, and its latency reading was really "how slow is the
+# slowest third-party LLM API right now", judged against a 1000 ms threshold.
+# us.proxy flapped operational/degraded every few minutes while this service
+# answered in 5 ms.
+#
+# Now a stale cache is served at once and ONE background refresh is started;
+# `checked_at` says how old the provider data is. Only an empty cache, or one
+# older than CACHE_MAX_STALE_SECONDS (a refresh that keeps failing or hanging
+# must not serve old data forever), makes the caller wait.
 _status_cache: dict[str, Any] = {}
 _cache_timestamp: float = 0
-CACHE_TTL_SECONDS = 10  # Cache status for 10 seconds
+CACHE_TTL_SECONDS = 10  # Fresh for 10 seconds: no refresh is started
+CACHE_MAX_STALE_SECONDS = 300  # Past this, the caller waits for a fresh check
+_refresh_task: "asyncio.Task[dict[str, Any]] | None" = None
 
 # Status levels
 STATUS_OPERATIONAL = "operational"
@@ -357,7 +373,10 @@ async def get_status() -> dict[str, Any]:
     """
     Get status for all providers.
 
-    Returns cached response if within TTL to prevent upstream API abuse.
+    Never waits on upstream providers while a cache younger than
+    CACHE_MAX_STALE_SECONDS exists: a stale cache is returned at once and a
+    single background refresh replaces it (see the note above `_status_cache`).
+    `checked_at` is when the returned provider data was measured.
 
     `status` covers only what this service alone can serve: non-pooled
     dependencies, plus any pool that has fallen below `min_available`. A single
@@ -373,12 +392,27 @@ async def get_status() -> dict[str, Any]:
             "pools": {"llm": {"status": ..., "available": 3, ...}}
         }
     """
-    global _status_cache, _cache_timestamp
+    global _refresh_task
 
-    # Return cached response if still valid (rate limiting)
-    now = time.monotonic()
-    if _status_cache and (now - _cache_timestamp) < CACHE_TTL_SECONDS:
+    age = time.monotonic() - _cache_timestamp
+    if _status_cache and age < CACHE_TTL_SECONDS:
         return _status_cache
+
+    # One refresh at a time, however many callers arrive while it runs.
+    if _refresh_task is None or _refresh_task.done():
+        _refresh_task = asyncio.create_task(_refresh_status())
+
+    if _status_cache and age < CACHE_MAX_STALE_SECONDS:
+        return _status_cache
+
+    # No cache yet, or too old to serve: wait for the refresh. shield() so a
+    # caller that disconnects does not cancel the refresh others share.
+    return await asyncio.shield(_refresh_task)
+
+
+async def _refresh_status() -> dict[str, Any]:
+    """Check every provider and replace the cache. Runs as one shared task."""
+    global _status_cache, _cache_timestamp
 
     async with httpx.AsyncClient() as client:
         # Check all providers concurrently
@@ -411,7 +445,7 @@ async def get_status() -> dict[str, Any]:
         "providers": results,
         "pools": pools,
     }
-    _cache_timestamp = now
+    _cache_timestamp = time.monotonic()
 
     return _status_cache
 
